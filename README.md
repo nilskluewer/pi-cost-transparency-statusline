@@ -12,15 +12,13 @@ After installing the package, run `/statusline` in Pi to open the selector and c
 
 ![Pi cost transparency status line showing its pastel sci-fi telemetry dashboard](./assets/statusline-preview.png)
 
-It replaces Pi's footer with a compact pastel telemetry dashboard that makes token usage and spend fully transparent:
+It replaces Pi's footer with a configurable telemetry status line available in two layouts (`detailed` and `minimal`):
 
-- current working directory, Git branch, and Git worktree name or no-worktree status
+- current working directory (shortened in `minimal` layout), Git branch, and Git worktree name or no-worktree status
 - active provider, model, and thinking level
-- accumulated input/output/cache-read/cache-write tokens
-- cache hit rate with a colored progress rail
-- context window usage with a colored progress rail
-- full cost breakdown: input, output, cache read, cache write, and total
-- configurable task progress and extension statuses
+- `detailed` layout: accumulated input/output/cache-read/cache-write tokens, cache hit rate with progress rail, context progress rail, and 4-decimal cost breakdown
+- `minimal` layout: compact two-line view with 2-decimal costs (`In`, `Out`, `R`, `W`, `Total`, `$/1M Out`) and Pi-style context percentage (`6.2%/1M`)
+- configurable extension statuses (such as sandbox status or task progress)
 - Codex or Anthropic subscription quota when provider data is available
 
 ## Install
@@ -43,14 +41,18 @@ The same settings are available without the selector:
 
 ```text
 /statusline list
+/statusline layout minimal
+/statusline layout detailed
+/statusline theme pi-default
 /statusline theme dracula
 /statusline theme
 /statusline add run-state
+/statusline remove cost-per-million-output
 /statusline remove cache-write
 /statusline reset
 ```
 
-Available items include provider/model, reasoning, Git branch/worktree, all token/cache counters, context, estimated session cost, extension task progress, and subscription quota.
+Available items include provider/model, reasoning, Git branch/worktree, token/cost counters (input, output, cache read, cache write), cache hit rate (`detailed`), context usage, estimated session cost, cost per million output tokens, extension statuses, and subscription quota.
 
 The model item includes the provider ID, for example `◈ github-copilot/gpt-6.1-sol · medium` or `◈ google-vertex/gemini-pro · medium`. It uses your existing model-item setting; no configuration change is needed.
 
@@ -63,6 +65,7 @@ The dotted separator adjusts to the terminal width. When the window gets narrowe
 | Theme ID | Historical reference |
 | --- | --- |
 | `pastel-sci-fi` | Existing default telemetry palette |
+| `pi-default` | Pi's built-in neutral grey footer palette |
 | `green-screen` | 1970s phosphor terminals and IBM 3270 |
 | `amber-crt` | 1980s P3 amber monochrome monitors |
 | `monokai` | 2006 TextMate; later Sublime Text default |
@@ -80,12 +83,16 @@ Historical references: [Smithsonian P3 monitor](https://www.si.edu/object/nmah_1
 In a Git worktree, the first line includes both identities:
 
 ```text
-/tmp/project/feature-worktree  ⎇ feature  ⌂ worktree:feature-worktree
+/t/p/feature-worktree  ⎇ feature  ⌂ worktree:feature-worktree
 ```
 
-## Subscription quota
+## Session cost
 
-The session cost rows work with Codex subscription authentication because Pi records usage on every assistant response. These are estimated API-equivalent costs from Pi's model catalogue, not an invoice or subscription charge.
+The cost rows use Pi's recorded usage for the whole session, including other branches and tracked work such as tools and summaries. They are not an invoice or subscription charge.
+
+The `$/1M Output` segment (enabled by default) divides total session cost (including input, output, and cache costs) by session output tokens and multiplies by 1,000,000. It shows `—` when no output tokens have been recorded. This is an all-in cost per million output tokens, not the model's output list price.
+
+## Subscription quota
 
 When `openai-codex` uses ChatGPT OAuth, the optional quota row queries the local Codex app server (`account/rateLimits/read`). It follows Codex's wording and shows the rolling window, remaining percentage, plan, and reset countdown without making a model request:
 

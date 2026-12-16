@@ -5,7 +5,6 @@
  * while optional subscription quota values are refreshed through provider-native integrations.
  */
 
-import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
 	getSettingsListTheme,
 	type ExtensionAPI,
@@ -16,18 +15,23 @@ import { Container, type SettingItem, SettingsList, Text, truncateToWidth, visib
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
 import { basename } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import {
 	createDefaultConfig,
 	describeConfig,
+	isLayoutId,
 	isSegmentEnabled,
 	isThemeId,
+	listLayouts,
 	listSegments,
 	listThemes,
 	loadConfig,
 	normalizeConfig,
 	saveConfig,
+	setLayout,
 	setSegment,
 	setTheme,
+	type LayoutId,
 	type SegmentId,
 	type StatuslineConfig,
 	type ThemeId,
@@ -71,6 +75,8 @@ type Palette = {
 	costTotal: Color;
 	task: Color;
 	quota: Color;
+	warning: Color;
+	error: Color;
 	sep: Color;
 };
 
@@ -128,6 +134,8 @@ function makePalette(colors: ThemeColors): Palette {
 		costTotal: status,
 		task: primary,
 		quota: status,
+		warning,
+		error: bad,
 		sep: dim,
 	};
 }
@@ -147,6 +155,34 @@ const PALETTES: Record<ThemeId, Palette> = {
 		dim: "#504c60",
 		empty: "#454154",
 	}),
+	// Pi's built-in dark footer palette (dim #7e888e, muted #9da5a9, warning #cd9a22, error #ea7f81).
+	"pi-default": {
+		cwd: hexColor("#7e888e"),
+		branch: hexColor("#7e888e"),
+		worktree: hexColor("#7e888e"),
+		model: hexColor("#7e888e"),
+		thinking: hexColor("#7e888e"),
+		runState: hexColor("#9da5a9"),
+		label: hexColor("#768186"),
+		tokIn: hexColor("#9da5a9"),
+		tokOut: hexColor("#9da5a9"),
+		tokCacheR: hexColor("#9da5a9"),
+		tokCacheW: hexColor("#9da5a9"),
+		cacheHit: hexColor("#9da5a9"),
+		context: hexColor("#9da5a9"),
+		contextEmpty: hexColor("#4a5156"),
+		contextText: hexColor("#7e888e"),
+		costIn: hexColor("#9da5a9"),
+		costOut: hexColor("#9da5a9"),
+		costCacheR: hexColor("#9da5a9"),
+		costCacheW: hexColor("#9da5a9"),
+		costTotal: hexColor("#9da5a9"),
+		task: hexColor("#7e888e"),
+		quota: hexColor("#9da5a9"),
+		warning: hexColor("#cd9a22"),
+		error: hexColor("#ea7f81"),
+		sep: hexColor("#5a6368"),
+	},
 	"green-screen": makePalette({
 		primary: "#54d68b",
 		secondary: "#84f7aa",
@@ -274,6 +310,7 @@ interface Totals {
 	costOut: number;
 	costCacheRead: number;
 	costCacheWrite: number;
+	costTotal: number;
 }
 
 function getGitWorktreeName(cwd: string): string | undefined {
@@ -315,6 +352,48 @@ function formatError(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
+const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+function abbreviateSegment(segment: string): string {
+	const graphemes = Array.from(graphemeSegmenter.segment(segment), ({ segment: g }) => g);
+	if (graphemes.length <= 1) return segment;
+	return graphemes[0] === "." ? `.${graphemes[1]}` : graphemes[0];
+}
+
+function shortenCwd(rawCwd: string, home: string): string {
+	const normalizedCwd = rawCwd.replaceAll("\\", "/");
+	const normalizedHome = home.replaceAll("\\", "/").replace(/\/+$/, "");
+	const isHome = normalizedHome.length > 0 && (normalizedCwd === normalizedHome || normalizedCwd.startsWith(`${normalizedHome}/`));
+	const display = isHome ? `~${normalizedCwd.slice(normalizedHome.length)}` : normalizedCwd;
+	const trimmed = display.length > 1 ? display.replace(/\/+$/, "") : display;
+
+	if (trimmed === "~" || trimmed === "/") return trimmed;
+
+	let prefix = "";
+	let rest = trimmed;
+	if (rest.startsWith("~/")) {
+		prefix = "~/";
+		rest = rest.slice(2);
+	} else if (rest.startsWith("/")) {
+		prefix = "/";
+		rest = rest.slice(1);
+	}
+
+	const parts = rest.split("/").filter(Boolean);
+	if (parts.length <= 1) return prefix + parts.join("/");
+
+	const last = parts.at(-1)!;
+	return `${prefix}${[...parts.slice(0, -1).map(abbreviateSegment), last].join("/")}`;
+}
+
+function formatWindow(tokens: number): string {
+	if (tokens < 1_000) return `${tokens}`;
+	if (tokens < 10_000) return `${(tokens / 1_000).toFixed(1).replace(/\.0$/, "")}k`;
+	if (tokens < 1_000_000) return `${Math.round(tokens / 1_000)}k`;
+	if (tokens < 10_000_000) return `${(tokens / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+	return `${Math.round(tokens / 1_000_000)}M`;
+}
+
 function formatTokenCount(n: number): string {
 	if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
 	if (n >= 1_000) return `${Math.round(n / 1_000)}k`;
@@ -325,8 +404,27 @@ function formatExactTokenCount(n: number): string {
 	return n.toLocaleString("en-US");
 }
 
-function formatUsd(n: number): string {
-	return `$${n.toFixed(4)}`;
+function formatContext(
+	ctxUsage: ReturnType<ExtensionContext["getContextUsage"]>,
+	fallbackWindow: number | undefined,
+	c: Palette,
+): string {
+	const window = ctxUsage?.contextWindow ?? fallbackWindow;
+	if (!window || window <= 0) return c.label("n/a");
+
+	const percent = ctxUsage?.percent;
+	if (percent === null || percent === undefined) {
+		return c.label(`?/${formatWindow(window)}`);
+	}
+
+	const text = `${percent.toFixed(1)}%/${formatWindow(window)}`;
+	if (percent > 90) return c.error(text);
+	if (percent > 70) return c.warning(text);
+	return c.contextText(text);
+}
+
+function formatUsd(n: number, decimals = 4): string {
+	return `$${n.toFixed(decimals)}`;
 }
 
 function collectTotals(ctx: ExtensionContext): Totals {
@@ -339,13 +437,15 @@ function collectTotals(ctx: ExtensionContext): Totals {
 		costOut: 0,
 		costCacheRead: 0,
 		costCacheWrite: 0,
+		costTotal: 0,
 	};
 
-	for (const entry of ctx.sessionManager.getBranch()) {
-		if (entry.type !== "message") continue;
-		// Assistant turns, plus nested model work reported by tools (subagents, codemode).
-		if (entry.message.role !== "assistant" && entry.message.role !== "toolResult") continue;
-		const usage = (entry.message as AssistantMessage).usage;
+	for (const entry of ctx.sessionManager.getEntries()) {
+		const usage = entry.type === "usage" || entry.type === "compaction" || entry.type === "branch_summary"
+			? entry.usage
+			: entry.type === "message" && (entry.message.role === "assistant" || entry.message.role === "toolResult")
+				? entry.message.usage
+				: undefined;
 		if (!usage) continue;
 		totals.tokIn += usage.input;
 		totals.tokOut += usage.output;
@@ -355,16 +455,22 @@ function collectTotals(ctx: ExtensionContext): Totals {
 		totals.costOut += usage.cost.output;
 		totals.costCacheRead += usage.cost.cacheRead;
 		totals.costCacheWrite += usage.cost.cacheWrite;
+		totals.costTotal += usage.cost.total;
 	}
 
 	return totals;
 }
 
-function statusText(footerData: ReadonlyFooterDataProvider): string | undefined {
+function statusText(footerData: ReadonlyFooterDataProvider, c: Palette): string | undefined {
 	const statuses = [...footerData.getExtensionStatuses()]
 		.filter(([key, value]) => key !== STATUSLINE_STATUS_KEY && value.trim().length > 0)
-		.map(([key, value]) => `${key}: ${value}`);
-	return statuses.length > 0 ? statuses.join("  ┊  ") : undefined;
+		.sort(([a], [b]) => a.localeCompare(b))
+		.map(([key, value]) => {
+			const clean = value.replace(/[\r\n\t]/g, " ").replace(/ +/g, " ").trim();
+			const plain = stripVTControlCharacters(clean).toLowerCase();
+			return plain.startsWith(key.toLowerCase()) ? clean : `${c.label(`${key}:`)} ${clean}`;
+		});
+	return statuses.length > 0 ? statuses.join(c.sep("  ┊  ")) : undefined;
 }
 
 function statuslineSegment(config: StatuslineConfig, id: SegmentId): boolean {
@@ -373,6 +479,12 @@ function statuslineSegment(config: StatuslineConfig, id: SegmentId): boolean {
 
 function saveSegmentConfig(config: StatuslineConfig, id: SegmentId, enabled: boolean): StatuslineConfig {
 	const next = setSegment(config, id, enabled);
+	saveConfig(next);
+	return next;
+}
+
+function saveLayoutConfig(config: StatuslineConfig, layout: LayoutId): StatuslineConfig {
+	const next = setLayout(config, layout);
 	saveConfig(next);
 	return next;
 }
@@ -398,11 +510,12 @@ async function openStatuslineSelector(
 		const title = new Text(
 			theme.fg("accent", theme.bold("Configure Status Line")) +
 				"\n" +
-				theme.fg("muted", "Choose a color theme and the items to display in the status line."),
+				theme.fg("muted", "Choose a layout, color theme, and the items to display in the status line."),
 			1,
 			1,
 		);
 		const segmentIds = new Set(listSegments().map((segment) => segment.id));
+		const layoutIds = new Set(listLayouts().map((item) => item.id));
 		const themeIds = new Set(listThemes().map((item) => item.id));
 		const settingsTheme = getSettingsListTheme();
 		const checkboxTheme = {
@@ -411,6 +524,13 @@ async function openStatuslineSelector(
 				settingsTheme.value(value === "enabled" ? "[x]" : value === "disabled" ? "[]" : value, selected),
 		};
 		const items: SettingItem[] = [
+			{
+				id: "layout",
+				label: "layout",
+				description: "Switch between the full telemetry table and the minimal 2-line layout",
+				currentValue: getConfig().layout,
+				values: listLayouts().map((item) => item.id),
+			},
 			{
 				id: "theme",
 				label: "color-theme",
@@ -447,6 +567,7 @@ async function openStatuslineSelector(
 						const next = createDefaultConfig();
 						saveConfig(next);
 						setConfig(next);
+						settingsList.updateValue("layout", next.layout);
 						settingsList.updateValue("theme", next.theme);
 						for (const segment of listSegments()) {
 							settingsList.updateValue(
@@ -454,7 +575,10 @@ async function openStatuslineSelector(
 								statuslineSegment(next, segment.id) ? "enabled" : "disabled",
 							);
 						}
-					} else if (themeIds.has(newValue) && id === "theme") {
+					} else if (layoutIds.has(newValue as LayoutId) && id === "layout") {
+						const next = saveLayoutConfig(getConfig(), newValue as LayoutId);
+						setConfig(next);
+					} else if (themeIds.has(newValue as ThemeId) && id === "theme") {
 						const next = saveThemeConfig(getConfig(), newValue as ThemeId);
 						setConfig(next);
 					} else if (segmentIds.has(id as SegmentId)) {
@@ -551,6 +675,29 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
+	const setLayoutFromCommand = (ctx: ExtensionContext, name: string | undefined) => {
+		const layout = name?.toLowerCase();
+		if (!layout) {
+			const current = listLayouts().find((item) => item.id === config.layout);
+			ctx.ui.notify(
+				`Current layout: ${current?.label ?? config.layout}\nAvailable: ${listLayouts().map((item) => item.id).join(", ")}`,
+				"info",
+			);
+			return;
+		}
+		if (!isLayoutId(layout)) {
+			ctx.ui.notify(`Unknown layout "${name}". Available: ${listLayouts().map((item) => item.id).join(", ")}`, "warning");
+			return;
+		}
+		try {
+			const next = saveLayoutConfig(config, layout);
+			applyConfig(next, ctx);
+			ctx.ui.notify(`Statusline layout set to "${layout}".`, "info");
+		} catch (error) {
+			ctx.ui.notify(`Could not save statusline settings: ${formatError(error)}`, "error");
+		}
+	};
+
 	const setThemeFromCommand = (ctx: ExtensionContext, name: string | undefined) => {
 		const theme = name?.toLowerCase();
 		if (!theme) {
@@ -575,7 +722,7 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	const statuslineCommand = {
-		description: "Configure statusline theme and items: list, theme, add/on, remove/off, reset",
+		description: "Configure statusline layout, theme, and items: list, layout, theme, add/on, remove/off, reset",
 		handler: async (args: string, ctx: ExtensionContext) => {
 			const tokens = args.trim().split(/\s+/).filter(Boolean);
 			const command = tokens[0]?.toLowerCase();
@@ -593,6 +740,10 @@ export default function (pi: ExtensionAPI) {
 				resetConfig(ctx);
 				return;
 			}
+			if (command === "layout") {
+				setLayoutFromCommand(ctx, name);
+				return;
+			}
 			if (command === "theme") {
 				setThemeFromCommand(ctx, name);
 				return;
@@ -605,17 +756,22 @@ export default function (pi: ExtensionAPI) {
 				setSegmentFromCommand(ctx, name, false);
 				return;
 			}
-			ctx.ui.notify("Usage: /statusline [list|theme|reset|on|off|add|remove] [theme|segment]", "warning");
+			ctx.ui.notify("Usage: /statusline [list|layout|theme|reset|on|off|add|remove] [layout|theme|segment]", "warning");
 		},
 		getArgumentCompletions: (argumentPrefix: string) => {
 			const tokens = argumentPrefix.split(/\s+/);
 			if (tokens.length <= 1) {
 				const prefix = tokens[0] ?? "";
-				return ["list", "theme", "reset", "on", "off", "add", "remove"]
+				return ["list", "layout", "theme", "reset", "on", "off", "add", "remove"]
 					.filter((value) => value.startsWith(prefix))
 					.map((value) => ({ value, label: value }));
 			}
 			const prefix = tokens.at(-1) ?? "";
+			if (tokens[0] === "layout") {
+				return listLayouts()
+					.filter((layout) => layout.id.startsWith(prefix))
+					.map((layout) => ({ value: layout.id, label: layout.label, description: layout.description }));
+			}
 			if (tokens[0] === "theme") {
 				return listThemes()
 					.filter((theme) => theme.id.startsWith(prefix))
@@ -647,32 +803,10 @@ export default function (pi: ExtensionAPI) {
 				invalidate() {},
 				render(width: number): string[] {
 					const c = getPalette(config.theme);
+					const isMinimal = config.layout === "minimal";
 					const totals = collectTotals(ctx);
 					const enabled = (id: SegmentId) => statuslineSegment(config, id);
-					const costTotal = totals.costIn + totals.costOut + totals.costCacheRead + totals.costCacheWrite;
 					const cacheWriteSupported = totals.tokCacheWrite > 0 || (ctx.model?.cost.cacheWrite ?? 0) > 0;
-					const totalInTokens = totals.tokIn + totals.tokCacheRead + totals.tokCacheWrite;
-					const cacheHitPct = totalInTokens > 0 ? ((totals.tokCacheRead / totalInTokens) * 100).toFixed(1) : "0.0";
-
-					const progressRail = (
-						percent: number,
-						fillColor: (text: string) => string,
-						railWidth = 18,
-					): string => {
-						const pct = Math.max(0, Math.min(100, percent || 0));
-						const filled = Math.round((pct / 100) * railWidth);
-						return (
-							c.sep("├") +
-							fillColor("━".repeat(filled)) +
-							c.contextEmpty("─".repeat(railWidth - filled)) +
-							c.sep("┤")
-						);
-					};
-
-					const ctxUsage = ctx.getContextUsage();
-					const contextText = ctxUsage
-						? `${c.context(formatExactTokenCount(ctxUsage.tokens ?? 0))}${c.label("/")}${c.context(formatExactTokenCount(ctxUsage.contextWindow))} tok ${progressRail(ctxUsage.percent ?? 0, c.cwd)} ${c.contextText(`${(ctxUsage.percent ?? 0).toFixed(1)}%`)}`
-						: c.context("n/a");
 
 					const thinkingLabels: Record<string, string> = {
 						off: "off",
@@ -688,7 +822,11 @@ export default function (pi: ExtensionAPI) {
 					const modelShort = modelId.includes("/") ? modelId.split("/").pop()! : modelId;
 					const modelLabel = ctx.model ? `${ctx.model.provider}/${modelShort}` : modelShort;
 					const home = homedir();
-					const cwd = ctx.cwd.startsWith(home) ? `~${ctx.cwd.slice(home.length)}` : ctx.cwd;
+					const cwd = isMinimal
+						? shortenCwd(ctx.cwd, home)
+						: ctx.cwd === home || ctx.cwd.startsWith(`${home}/`)
+							? `~${ctx.cwd.slice(home.length)}`
+							: ctx.cwd;
 					const branch = footerData.getGitBranch();
 
 					const cwdPart = enabled("cwd") ? c.cwd(cwd) : "";
@@ -701,7 +839,7 @@ export default function (pi: ExtensionAPI) {
 					if (enabled("model")) rightParts.push(c.model(`◈ ${modelLabel}`));
 					if (enabled("thinking")) rightParts.push(c.thinking(thinking));
 					if (enabled("run-state")) {
-						const stateColor = runState === "Working" ? c.tokCacheW : runState === "Thinking" ? c.thinking : c.runState;
+						const stateColor = runState === "Working" ? c.costCacheW : runState === "Thinking" ? c.thinking : c.runState;
 						rightParts.push(stateColor(runState));
 					}
 					const right1 = truncateToWidth(rightParts.join(c.label(" · ")), width, "");
@@ -724,44 +862,131 @@ export default function (pi: ExtensionAPI) {
 					}
 
 					const SEP = c.sep("  ┊  ");
-					const columns: Array<{
-						header: string;
-						tokens: string;
-						cost: string;
-					}> = [];
-					if (enabled("input")) columns.push({ header: c.tokIn("▲ ") + c.label("Input"), tokens: c.tokIn(formatTokenCount(totals.tokIn)), cost: c.costIn(formatUsd(totals.costIn)) });
-					if (enabled("output")) columns.push({ header: c.tokOut("▼ ") + c.label("Output"), tokens: c.tokOut(formatTokenCount(totals.tokOut)), cost: c.costOut(formatUsd(totals.costOut)) });
-					if (enabled("cache-read")) columns.push({ header: c.tokCacheR("◆ ") + c.label("Cache read"), tokens: c.tokCacheR(formatTokenCount(totals.tokCacheRead)), cost: c.costCacheR(formatUsd(totals.costCacheRead)) });
-					if (enabled("cache-write")) columns.push({ header: c.tokCacheW("◆ ") + c.label("Cache write"), tokens: c.tokCacheW(cacheWriteSupported ? formatTokenCount(totals.tokCacheWrite) : "n/a"), cost: c.costCacheW(cacheWriteSupported ? formatUsd(totals.costCacheWrite) : "n/a") });
-					if (enabled("cache-hit")) columns.push({ header: c.cacheHit("✦ ") + c.label("Cache hit"), tokens: c.cacheHit(`${cacheHitPct}%`), cost: progressRail(totalInTokens > 0 ? (totals.tokCacheRead / totalInTokens) * 100 : 0, c.cacheHit, 10) });
+					const metricsLines: string[] = [];
 
-					const cells = columns.map((column) => {
-						const columnWidth = Math.max(visibleWidth(column.header), visibleWidth(column.tokens), visibleWidth(column.cost));
-						const pad = (value: string) => value + " ".repeat(columnWidth - visibleWidth(value));
-						return { header: pad(column.header), tokens: pad(column.tokens), cost: pad(column.cost) };
-					});
-					const columnLines = cells.length > 0
-						? [
+					if (isMinimal) {
+						const breakdownItems: string[] = [];
+						if (enabled("input")) breakdownItems.push(c.label("In ") + c.costIn(formatUsd(totals.costIn, 2)));
+						if (enabled("output")) breakdownItems.push(c.label("Out ") + c.costOut(formatUsd(totals.costOut, 2)));
+						if (enabled("cache-read")) breakdownItems.push(c.label("R ") + c.costCacheR(formatUsd(totals.costCacheRead, 2)));
+						if (enabled("cache-write")) {
+							breakdownItems.push(c.label("W ") + c.costCacheW(cacheWriteSupported ? formatUsd(totals.costCacheWrite, 2) : "n/a"));
+						}
+
+						const summaryItems: string[] = [];
+						if (enabled("session-cost")) {
+							summaryItems.push(c.label("Total ") + c.costTotal(formatUsd(totals.costTotal, 2)));
+						}
+						if (enabled("cost-per-million-output")) {
+							const rate = totals.tokOut > 0 ? formatUsd(totals.costTotal * 1_000_000 / totals.tokOut, 2) : "—";
+							summaryItems.push(c.label("$/1M Out ") + c.costTotal(rate));
+						}
+
+						const breakdownLine = breakdownItems.join("  ");
+						const leftMetrics = [breakdownLine, ...summaryItems].filter(Boolean).join(SEP);
+						const rightMetrics = enabled("context") ? formatContext(ctx.getContextUsage(), ctx.model?.contextWindow, c) : "";
+
+						if (leftMetrics && rightMetrics) {
+							const gap = width - visibleWidth(leftMetrics) - visibleWidth(rightMetrics);
+							if (gap >= 2) {
+								metricsLines.push(leftMetrics + " ".repeat(gap) + rightMetrics);
+							} else if (breakdownLine && summaryItems.length > 0) {
+								metricsLines.push(breakdownLine);
+								const summaryLine = summaryItems.join(SEP);
+								const summaryGap = width - visibleWidth(summaryLine) - visibleWidth(rightMetrics);
+								if (summaryGap >= 2) {
+									metricsLines.push(summaryLine + " ".repeat(summaryGap) + rightMetrics);
+								} else {
+									metricsLines.push(...(visibleWidth(summaryLine) <= width ? [summaryLine] : summaryItems), rightMetrics);
+								}
+							} else {
+								const fallback = visibleWidth(leftMetrics) <= width
+									? [leftMetrics]
+									: [breakdownLine, ...summaryItems].filter(Boolean);
+								metricsLines.push(...fallback, rightMetrics);
+							}
+						} else if (leftMetrics) {
+							if (visibleWidth(leftMetrics) <= width) {
+								metricsLines.push(leftMetrics);
+							} else {
+								const summaryLine = summaryItems.join(SEP);
+								if (breakdownLine) metricsLines.push(breakdownLine);
+								if (summaryLine) {
+									metricsLines.push(...(visibleWidth(summaryLine) <= width ? [summaryLine] : summaryItems));
+								}
+							}
+						} else if (rightMetrics) {
+							metricsLines.push(rightMetrics);
+						}
+					} else {
+						const totalInTokens = totals.tokIn + totals.tokCacheRead + totals.tokCacheWrite;
+						const cacheHitPct = totalInTokens > 0 ? ((totals.tokCacheRead / totalInTokens) * 100).toFixed(1) : "0.0";
+
+						const progressRail = (
+							percent: number,
+							fillColor: (text: string) => string,
+							railWidth = 18,
+						): string => {
+							const pct = Math.max(0, Math.min(100, percent || 0));
+							const filled = Math.round((pct / 100) * railWidth);
+							return (
+								c.sep("├") +
+								fillColor("━".repeat(filled)) +
+								c.contextEmpty("─".repeat(railWidth - filled)) +
+								c.sep("┤")
+							);
+						};
+
+						const ctxUsage = ctx.getContextUsage();
+						const contextText = ctxUsage
+							? `${c.context(formatExactTokenCount(ctxUsage.tokens ?? 0))}${c.label("/")}${c.context(formatExactTokenCount(ctxUsage.contextWindow))} tok ${progressRail(ctxUsage.percent ?? 0, c.cwd)} ${c.contextText(`${(ctxUsage.percent ?? 0).toFixed(1)}%`)}`
+							: c.context("n/a");
+
+						const columns: Array<{
+							header: string;
+							tokens: string;
+							cost: string;
+						}> = [];
+						if (enabled("input")) columns.push({ header: c.tokIn("▲ ") + c.label("Input"), tokens: c.tokIn(formatTokenCount(totals.tokIn)), cost: c.costIn(formatUsd(totals.costIn)) });
+						if (enabled("output")) columns.push({ header: c.tokOut("▼ ") + c.label("Output"), tokens: c.tokOut(formatTokenCount(totals.tokOut)), cost: c.costOut(formatUsd(totals.costOut)) });
+						if (enabled("cache-read")) columns.push({ header: c.tokCacheR("◆ ") + c.label("Cache read"), tokens: c.tokCacheR(formatTokenCount(totals.tokCacheRead)), cost: c.costCacheR(formatUsd(totals.costCacheRead)) });
+						if (enabled("cache-write")) columns.push({ header: c.tokCacheW("◆ ") + c.label("Cache write"), tokens: c.tokCacheW(cacheWriteSupported ? formatTokenCount(totals.tokCacheWrite) : "n/a"), cost: c.costCacheW(cacheWriteSupported ? formatUsd(totals.costCacheWrite) : "n/a") });
+						if (enabled("cache-hit")) columns.push({ header: c.cacheHit("✦ ") + c.label("Cache hit"), tokens: c.cacheHit(`${cacheHitPct}%`), cost: progressRail(totalInTokens > 0 ? (totals.tokCacheRead / totalInTokens) * 100 : 0, c.cacheHit, 10) });
+
+						const cells = columns.map((column) => {
+							const columnWidth = Math.max(visibleWidth(column.header), visibleWidth(column.tokens), visibleWidth(column.cost));
+							const pad = (value: string) => value + " ".repeat(columnWidth - visibleWidth(value));
+							return { header: pad(column.header), tokens: pad(column.tokens), cost: pad(column.cost) };
+						});
+						if (cells.length > 0) {
+							metricsLines.push(
 								cells.map((cell) => cell.header).join(SEP),
 								cells.map((cell) => cell.tokens).join(SEP),
 								cells.map((cell) => cell.cost).join(SEP),
-							]
-						: [];
+							);
+						}
 
-					const totalText = enabled("session-cost")
-						? c.costTotal("∑ ") + c.label("Total ") + c.costTotal(formatUsd(costTotal))
-						: "";
-					const contextLine = enabled("context") ? c.label("Context ") + contextText : "";
-					const line5 = contextLine || totalText
-						? contextLine && totalText
-							? contextLine + " ".repeat(Math.max(2, width - visibleWidth(contextLine) - visibleWidth(totalText))) + totalText
-							: contextLine + totalText
-						: "";
+						const costItems: string[] = [];
+						if (enabled("session-cost")) {
+							costItems.push(c.costTotal("∑ ") + c.label("Total ") + c.costTotal(formatUsd(totals.costTotal)));
+						}
+						if (enabled("cost-per-million-output")) {
+							const rate = totals.tokOut > 0 ? formatUsd(totals.costTotal * 1_000_000 / totals.tokOut) : "—";
+							costItems.push(c.label("$/1M Output ") + c.costTotal(rate));
+						}
+						const contextLine = enabled("context") ? c.label("Context ") + contextText : "";
+						const costLine = costItems.join(SEP);
+						const gap = width - visibleWidth(contextLine) - visibleWidth(costLine);
+						const summaryLines = contextLine && costLine && gap >= 2
+							? [contextLine + " ".repeat(gap) + costLine]
+							: [contextLine, ...(visibleWidth(costLine) <= width ? [costLine] : costItems)];
+						metricsLines.push(...summaryLines);
+					}
 
 					const extraLines: string[] = [];
 					if (enabled("task-progress")) {
-						const progress = statusText(footerData);
-						if (progress) extraLines.push(truncateToWidth(c.task("Task ") + progress, width));
+						const progress = statusText(footerData, c);
+						if (progress) extraLines.push(truncateToWidth(isMinimal ? progress : c.task("Task ") + progress, width));
 					}
 					if (enabled("subscription-quota") && quotaSnapshot) {
 						const activeProvider = ctx.model?.provider;
@@ -769,12 +994,12 @@ export default function (pi: ExtensionAPI) {
 							(quotaSnapshot.provider === "anthropic" && activeProvider === "anthropic");
 						if (matches) {
 							const minimumRemaining = Math.min(...quotaSnapshot.windows.map(quotaRemaining));
-							const color = minimumRemaining <= 10 ? c.tokOut : minimumRemaining <= 25 ? c.thinking : c.quota;
+							const color = minimumRemaining <= 10 ? c.error : minimumRemaining <= 25 ? c.warning : c.quota;
 							extraLines.push(truncateToWidth(color(`Quota ${formatQuota(quotaSnapshot)}`), width));
 						}
 					}
 
-					return [line1, ...columnLines, line5, ...extraLines]
+					return [line1, ...metricsLines, ...extraLines]
 						.filter((line) => line.length > 0)
 						.map((line) => truncateToWidth(line, width, ""));
 				},

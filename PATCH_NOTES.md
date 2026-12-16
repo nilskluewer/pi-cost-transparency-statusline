@@ -1,5 +1,23 @@
 # Patch notes
 
+## 0.7.0
+
+### Added
+
+- Added selectable `layout` modes (`detailed` and `minimal`) via `/statusline` and `/statusline layout <detailed|minimal>`.
+- Added the `minimal` 2-line layout with fish-style shortened directory paths, 2-decimal cost breakdown (`In`, `Out`, `R`, `W`, `Total`, `$/1M Out`) without symbols or token counts, Pi-style context usage (`6.2%/1M`) with warning/error thresholds, and clean extension status display.
+- Added the `pi-default` color theme matching Pi's built-in neutral grey footer palette (`#7e888e` / `#9da5a9`) with Pi's warning (`#cd9a22`) and error (`#ea7f81`) highlights.
+
+## 0.6.0
+
+### Added
+
+- Added the `cost-per-million-output` (`$/1M Output`) segment, enabled by default, showing all-in session cost per million output tokens.
+
+### Changed
+
+- Aggregated session token and cost totals across all session entries (`getEntries()`, including `usage`, `compaction`, `branch_summary`, `assistant`, and `toolResult` entries) using Pi's recorded `usage.cost.total`.
+
 ## Next release
 
 ### Added

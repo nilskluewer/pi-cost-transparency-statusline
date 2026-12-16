@@ -17,6 +17,7 @@ export type SegmentId =
 	| "cache-hit"
 	| "context"
 	| "session-cost"
+	| "cost-per-million-output"
 	| "task-progress"
 	| "subscription-quota";
 
@@ -26,8 +27,22 @@ export interface SegmentDefinition {
 	description: string;
 }
 
+export type LayoutId = "detailed" | "minimal";
+
+export interface LayoutDefinition {
+	id: LayoutId;
+	label: string;
+	description: string;
+}
+
+export const LAYOUTS: readonly LayoutDefinition[] = [
+	{ id: "detailed", label: "detailed", description: "Full token and cost table with progress rails" },
+	{ id: "minimal", label: "minimal", description: "Compact two-line layout with 2-decimal costs and Pi-style context %" },
+];
+
 export type ThemeId =
 	| "pastel-sci-fi"
+	| "pi-default"
 	| "green-screen"
 	| "amber-crt"
 	| "monokai"
@@ -46,6 +61,7 @@ export interface ThemeDefinition {
 
 export const THEMES: readonly ThemeDefinition[] = [
 	{ id: "pastel-sci-fi", label: "pastel sci-fi", description: "Current pastel telemetry palette" },
+	{ id: "pi-default", label: "Pi default", description: "Pi's built-in neutral grey footer palette" },
 	{ id: "green-screen", label: "green screen", description: "1970s phosphor terminal / IBM 3270" },
 	{ id: "amber-crt", label: "amber CRT", description: "1980s amber monochrome monitor" },
 	{ id: "monokai", label: "Monokai", description: "2006 TextMate and Sublime classic" },
@@ -64,14 +80,15 @@ export const SEGMENTS: readonly SegmentDefinition[] = [
 	{ id: "model", label: "model", description: "Current provider and model name" },
 	{ id: "thinking", label: "reasoning", description: "Current thinking level" },
 	{ id: "run-state", label: "run-state", description: "Ready, working, or thinking state" },
-	{ id: "input", label: "input-tokens", description: "Accumulated input tokens" },
-	{ id: "output", label: "output-tokens", description: "Accumulated output tokens" },
-	{ id: "cache-read", label: "cache-read", description: "Accumulated cache-read tokens" },
-	{ id: "cache-write", label: "cache-write", description: "Accumulated cache-write tokens" },
-	{ id: "cache-hit", label: "cache-hit", description: "Prompt cache hit rate" },
+	{ id: "input", label: "input-tokens", description: "Accumulated input tokens and cost" },
+	{ id: "output", label: "output-tokens", description: "Accumulated output tokens and cost" },
+	{ id: "cache-read", label: "cache-read", description: "Accumulated cache-read tokens and cost" },
+	{ id: "cache-write", label: "cache-write", description: "Accumulated cache-write tokens and cost" },
+	{ id: "cache-hit", label: "cache-hit", description: "Prompt cache hit rate (detailed layout)" },
 	{ id: "context", label: "context", description: "Context window usage" },
 	{ id: "session-cost", label: "session-cost", description: "Estimated session cost" },
-	{ id: "task-progress", label: "task-progress", description: "Progress published by other Pi extensions" },
+	{ id: "cost-per-million-output", label: "cost-per-million-output", description: "Total session cost per million output tokens" },
+	{ id: "task-progress", label: "extension-status", description: "Statuses published by other Pi extensions (e.g. sandbox, tasks)" },
 	{
 		id: "subscription-quota",
 		label: "subscription-quota",
@@ -81,6 +98,7 @@ export const SEGMENTS: readonly SegmentDefinition[] = [
 
 export interface StatuslineConfig {
 	version: 2;
+	layout: LayoutId;
 	theme: ThemeId;
 	segments: SegmentId[];
 	quotaRefreshIntervalMs: number;
@@ -99,6 +117,7 @@ const DEFAULT_SEGMENTS: SegmentId[] = [
 	"cache-hit",
 	"context",
 	"session-cost",
+	"cost-per-million-output",
 	"task-progress",
 	"subscription-quota",
 ];
@@ -113,6 +132,7 @@ export function getConfigPath(): string {
 export function createDefaultConfig(): StatuslineConfig {
 	return {
 		version: 2,
+		layout: "detailed",
 		theme: "pastel-sci-fi",
 		segments: [...DEFAULT_SEGMENTS],
 		quotaRefreshIntervalMs: DEFAULT_REFRESH_INTERVAL_MS,
@@ -123,8 +143,16 @@ export function listSegments(): readonly SegmentDefinition[] {
 	return SEGMENTS;
 }
 
+export function listLayouts(): readonly LayoutDefinition[] {
+	return LAYOUTS;
+}
+
 export function listThemes(): readonly ThemeDefinition[] {
 	return THEMES;
+}
+
+export function isLayoutId(value: string): value is LayoutId {
+	return LAYOUTS.some((layout) => layout.id === value);
 }
 
 export function isThemeId(value: string): value is ThemeId {
@@ -140,6 +168,7 @@ export function normalizeConfig(value: unknown): StatuslineConfig {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return fallback;
 
 	const input = value as Record<string, unknown>;
+	const layout = typeof input.layout === "string" && isLayoutId(input.layout) ? input.layout : fallback.layout;
 	const theme = typeof input.theme === "string" && isThemeId(input.theme) ? input.theme : fallback.theme;
 	const rawSegments = Array.isArray(input.segments) ? input.segments : fallback.segments;
 	const selected = new Set(rawSegments.filter((segment): segment is SegmentId => typeof segment === "string" && isSegmentId(segment)));
@@ -148,6 +177,7 @@ export function normalizeConfig(value: unknown): StatuslineConfig {
 
 	return {
 		version: 2,
+		layout,
 		theme,
 		segments,
 		quotaRefreshIntervalMs: Number.isFinite(refresh)
@@ -178,6 +208,10 @@ export function saveConfig(config: StatuslineConfig, path = getConfigPath()): vo
 	}
 }
 
+export function setLayout(config: StatuslineConfig, layout: LayoutId): StatuslineConfig {
+	return normalizeConfig({ ...config, layout });
+}
+
 export function setTheme(config: StatuslineConfig, theme: ThemeId): StatuslineConfig {
 	return normalizeConfig({ ...config, theme });
 }
@@ -194,7 +228,9 @@ export function isSegmentEnabled(config: StatuslineConfig, id: SegmentId): boole
 }
 
 export function describeConfig(config: StatuslineConfig): string {
+	const layout = LAYOUTS.find((item) => item.id === config.layout);
 	const theme = THEMES.find((item) => item.id === config.theme);
+	const layoutLine = `layout: ${layout?.label ?? config.layout}`;
 	const themeLine = `theme: ${theme?.label ?? config.theme}`;
-	return [themeLine, ...SEGMENTS.map((segment) => `${config.segments.includes(segment.id) ? "✓" : " "} ${segment.label} — ${segment.description}`)].join("\n");
+	return [layoutLine, themeLine, ...SEGMENTS.map((segment) => `${config.segments.includes(segment.id) ? "✓" : " "} ${segment.label} — ${segment.description}`)].join("\n");
 }

@@ -1,23 +1,47 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import test, { after } from "node:test";
 import { pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 
 // Pi supplies these peer dependencies to extensions. Also support a global Pi
-// install, as used by the package smoke test, without installing a second copy.
+// install or wrapper script (such as inside a sandbox) without installing a second copy.
 let hostParentURL;
+function resolveHostPiEntry() {
+  const candidates = [];
+  if (process.env.PI_PACKAGE_DIR) {
+    candidates.push(join(process.env.PI_PACKAGE_DIR, "dist/index.js"));
+  }
+  try {
+    const globalRoot = execFileSync("npm", ["root", "-g"], { encoding: "utf8" }).trim();
+    candidates.push(join(globalRoot, "@earendil-works/pi-coding-agent/dist/index.js"));
+  } catch {}
+  try {
+    const piBin = execFileSync("which", ["pi"], { encoding: "utf8" }).trim();
+    if (piBin && existsSync(piBin)) {
+      const content = readFileSync(piBin, "utf8");
+      const match = content.match(/['"]([^'"]+@earendil-works\/pi-coding-agent\/dist\/cli\.js)['"]/);
+      if (match) candidates.push(join(dirname(match[1]), "index.js"));
+    }
+  } catch {}
+  return candidates.find((candidate) => existsSync(candidate));
+}
+
 registerHooks({
   resolve(specifier, context, nextResolve) {
     try {
       return nextResolve(specifier, context);
     } catch (error) {
       if (error.code !== "ERR_MODULE_NOT_FOUND" || !specifier.startsWith("@earendil-works/pi-")) throw error;
-      hostParentURL ??= pathToFileURL(join(execFileSync("npm", ["root", "-g"], { encoding: "utf8" }).trim(), "@earendil-works/pi-coding-agent/dist/index.js")).href;
+      if (!hostParentURL) {
+        const entry = resolveHostPiEntry();
+        if (!entry) throw error;
+        hostParentURL = pathToFileURL(entry).href;
+      }
       return nextResolve(specifier, { ...context, parentURL: hostParentURL });
     }
   },
@@ -34,27 +58,44 @@ after(() => {
 
 const { default: statusline } = await import("../extensions/statusline.ts");
 const { visibleWidth } = await import("@earendil-works/pi-tui");
-const { createDefaultConfig } = await import("../extensions/config.ts");
+const { createDefaultConfig, normalizeConfig } = await import("../extensions/config.ts");
 
-async function createFooter({ provider = "github-copilot", id = "gpt-6.1-sol", cwd = process.cwd(), branch = "main", segments, noModel = false } = {}) {
+async function createFooter({
+  provider = "github-copilot",
+  id = "gpt-6.1-sol",
+  cwd = process.cwd(),
+  branch = "main",
+  layout = "detailed",
+  theme = "pastel-sci-fi",
+  segments,
+  noModel = false,
+  entries = [],
+  contextUsage,
+  contextWindow,
+  extensionStatuses = new Map(),
+} = {}) {
   const config = createDefaultConfig();
+  config.layout = layout;
+  config.theme = theme;
   if (segments) config.segments = segments;
   writeFileSync(join(agentDir, "pi-cost-transparency-statusline.json"), JSON.stringify(config));
   const handlers = new Map();
+  const commands = new Map();
   let footer;
   const ctx = {
     cwd,
     mode: "tui",
-    model: noModel ? undefined : { provider, id, cost: { cacheWrite: 0 } },
+    model: noModel ? undefined : { provider, id, contextWindow, cost: { cacheWrite: 0 } },
     modelRegistry: { isUsingOAuth: () => false },
-    sessionManager: { getBranch: () => [] },
-    getContextUsage: () => undefined,
+    sessionManager: { getEntries: () => entries },
+    getContextUsage: () => contextUsage,
     ui: {
+      notify() {},
       setFooter(factory) {
         if (!factory) return;
         footer = factory({ requestRender() {} }, {}, {
           getGitBranch: () => branch,
-          getExtensionStatuses: () => new Map(),
+          getExtensionStatuses: () => extensionStatuses,
           onBranchChange: () => () => {},
         });
       },
@@ -62,11 +103,11 @@ async function createFooter({ provider = "github-copilot", id = "gpt-6.1-sol", c
   };
   statusline({
     on: (name, handler) => handlers.set(name, handler),
-    registerCommand() {},
+    registerCommand: (name, def) => commands.set(name, def),
     getThinkingLevel: () => "medium",
   });
   await handlers.get("session_start")({}, ctx);
-  return { footer, ctx, handlers, header: (width) => stripVTControlCharacters(footer.render(width)[0] ?? "") };
+  return { footer, ctx, handlers, commands, header: (width) => stripVTControlCharacters(footer.render(width)[0] ?? "") };
 }
 
 // Oracles: the requested provider identity comes from ctx.model.provider, not
@@ -144,4 +185,163 @@ test("long Git identity and wide Unicode paths cannot displace the model", async
       for (const row of footer.render(width)) assert.ok(visibleWidth(row) <= width);
     }
   }
+});
+
+function recordedUsage(output, total) {
+  return {
+    input: 20_000,
+    output,
+    cacheRead: 50_000,
+    cacheWrite: 5_000,
+    cost: { input: 0.1, output: 0.2, cacheRead: 0.3, cacheWrite: 0.4, total },
+  };
+}
+
+test("cost per million output uses Pi's recorded totals and output across the whole session", async () => {
+  const entries = [
+    { type: "message", id: "current", parentId: null, message: { role: "assistant", usage: recordedUsage(60_000, 6) } },
+    { type: "message", id: "other-branch", parentId: null, message: { role: "assistant", usage: recordedUsage(20_000, 2) } },
+    { type: "message", message: { role: "toolResult", usage: recordedUsage(10_000, 2) } },
+    { type: "message", message: { role: "toolResult" } },
+    { type: "usage", usage: recordedUsage(5_000, 2) },
+    { type: "compaction", usage: recordedUsage(4_000, 2) },
+    { type: "branch_summary", usage: recordedUsage(1_000, 2) },
+    { type: "compaction" },
+  ];
+  const { footer } = await createFooter({ entries, segments: ["context", "session-cost", "cost-per-million-output"] });
+  const wide = footer.render(120).map(stripVTControlCharacters);
+  assert.match(wide.at(-1), /Total \$16\.0000.*\$\/1M Output \$160\.0000/);
+  const narrow = footer.render(28).map(stripVTControlCharacters);
+  assert.ok(narrow.includes("∑ Total $16.0000"));
+  assert.ok(narrow.includes("$/1M Output $160.0000"));
+  assert.ok(narrow.every((row) => visibleWidth(row) <= 28));
+});
+
+test("the output cost segment is enabled by default and shows no rate without output", async () => {
+  const entries = [{ type: "usage", usage: recordedUsage(0, 1) }];
+  const { footer: defaults } = await createFooter({ entries });
+  assert.match(defaults.render(120).map(stripVTControlCharacters).join("\n"), /\$\/1M Output —/);
+  const { footer: enabled } = await createFooter({ entries, segments: ["cost-per-million-output"] });
+  assert.deepEqual(enabled.render(120).map(stripVTControlCharacters), ["$/1M Output —"]);
+});
+
+test("minimal layout renders two lines with 2-decimal costs, no symbols or tokens, no cache hit, and Pi-style context", async () => {
+  const entries = [
+    {
+      type: "message",
+      message: {
+        role: "assistant",
+        usage: {
+          input: 12_345,
+          output: 3_456,
+          cacheRead: 50_000,
+          cacheWrite: 0,
+          cost: { input: 0.0154, output: 0.0456, cacheRead: 0.0123, cacheWrite: 0, total: 0.0733 },
+        },
+      },
+    },
+  ];
+  const { footer } = await createFooter({
+    layout: "minimal",
+    provider: "google-vertex",
+    id: "gemini-4-neon",
+    cwd: join(homedir(), "w/harness/pi-cost-transparency-statusline"),
+    branch: "main",
+    entries,
+    contextUsage: { tokens: 62_000, contextWindow: 1_000_000, percent: 6.2 },
+  });
+  const lines = footer.render(120).map(stripVTControlCharacters);
+  assert.equal(lines.length, 2, `expected 2-line minimal layout, got:\n${lines.join("\n")}`);
+  assert.ok(lines[0].startsWith("~/w/h/pi-cost-transparency-statusline  ⎇ main  ⌂ no worktree"));
+  assert.ok(lines[0].endsWith("◈ google-vertex/gemini-4-neon · medium"));
+  assert.ok(lines[1].startsWith("In $0.02  Out $0.05  R $0.01  W n/a  ┊  Total $0.07  ┊  $/1M Out $21.21"));
+  assert.ok(lines[1].endsWith("6.2%/1M"));
+  assert.equal(visibleWidth(lines[1]), 120);
+
+  const combined = lines.join("\n");
+  assert.ok(!combined.includes("12k") && !combined.includes("50k") && !combined.includes("62,000"));
+  assert.ok(!/[▲▼◆✦∑├━]/.test(combined) && !combined.includes("Cache hit"));
+
+  const narrow = footer.render(28).map(stripVTControlCharacters);
+  assert.ok(narrow.every((row) => visibleWidth(row) <= 28));
+});
+
+test("layout can be switched dynamically via /statusline layout and defaults to detailed", async () => {
+  assert.equal(normalizeConfig({ version: 2, theme: "amber-crt", segments: ["cwd"] }).layout, "detailed");
+  const { footer, ctx, commands } = await createFooter({
+    cwd: join(homedir(), "w/harness/pi-cost-transparency-statusline"),
+    contextUsage: { tokens: 62_000, contextWindow: 1_000_000, percent: 6.2 },
+  });
+  assert.ok(footer.render(120).length >= 5, "detailed layout starts with full telemetry table");
+  await commands.get("statusline").handler("layout minimal", ctx);
+  assert.equal(footer.render(120).length, 2, "switching to minimal collapses to 2 lines");
+  await commands.get("statusline").handler("layout detailed", ctx);
+  assert.ok(footer.render(120).length >= 5, "switching back restores detailed layout");
+});
+
+test("minimal directory shortening abbreviates ancestors, preserves dotfiles and leaf, and handles home boundaries", async () => {
+  const home = homedir();
+  const cases = [
+    { cwd: home, expected: "~" },
+    { cwd: join(home, "w"), expected: "~/w" },
+    { cwd: join(home, "w/harness/pi-cost-transparency-statusline"), expected: "~/w/h/pi-cost-transparency-statusline" },
+    { cwd: join(home, ".pi/agent/skills"), expected: "~/.p/a/skills" },
+    { cwd: "/tmp/project/feature-worktree", expected: "/t/p/feature-worktree" },
+    { cwd: "/project", expected: "/project" },
+  ];
+  for (const { cwd, expected } of cases) {
+    const { header } = await createFooter({ layout: "minimal", cwd, segments: ["cwd"] });
+    assert.equal(header(120), expected);
+  }
+});
+
+test("pi-default theme uses Pi's neutral grey and highlights context thresholds with Pi warning/error colors", async () => {
+  const { footer: unknown } = await createFooter({
+    layout: "minimal",
+    theme: "pi-default",
+    segments: ["context"],
+    contextUsage: { tokens: null, contextWindow: 1_000_000, percent: null },
+  });
+  assert.equal(stripVTControlCharacters(unknown.render(80)[0]), "?/1M");
+
+  const { footer: normal } = await createFooter({
+    layout: "minimal",
+    theme: "pi-default",
+    segments: ["cwd", "context"],
+    cwd: "/project",
+    contextUsage: { tokens: 100_000, contextWindow: 200_000, percent: 50 },
+  });
+  const { footer: warn } = await createFooter({
+    layout: "minimal",
+    theme: "pi-default",
+    segments: ["context"],
+    contextUsage: { tokens: 150_000, contextWindow: 200_000, percent: 75 },
+  });
+  const { footer: critical } = await createFooter({
+    layout: "minimal",
+    theme: "pi-default",
+    segments: ["context"],
+    contextUsage: { tokens: 190_000, contextWindow: 200_000, percent: 95 },
+  });
+
+  const normalRows = normal.render(80);
+  assert.ok(normalRows[0].includes("\x1b[38;2;126;136;142m"), "cwd uses Pi dim grey #7e888e");
+  assert.ok(normalRows[1].includes("\x1b[38;2;126;136;142m50.0%/200k"));
+  assert.ok(warn.render(80)[0].includes("\x1b[38;2;205;154;34m75.0%/200k"), "warning uses Pi #cd9a22");
+  assert.ok(critical.render(80)[0].includes("\x1b[38;2;234;127;129m95.0%/200k"), "error uses Pi #ea7f81");
+});
+
+test("extension statuses such as sandbox status are preserved cleanly in minimal layout", async () => {
+  const statuses = new Map([
+    ["sandbox", "sandbox: gondolin"],
+    ["build", "running\nchecks"],
+  ]);
+  const { footer } = await createFooter({
+    layout: "minimal",
+    segments: ["cwd", "task-progress"],
+    cwd: "/project",
+    extensionStatuses: statuses,
+  });
+  const lines = footer.render(120).map(stripVTControlCharacters);
+  assert.deepEqual(lines, ["/project", "build: running checks  ┊  sandbox: gondolin"]);
 });
