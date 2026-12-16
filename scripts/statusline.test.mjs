@@ -254,9 +254,7 @@ test("minimal layout renders two lines with 2-decimal costs, no symbols or token
   assert.equal(lines.length, 2, `expected 2-line minimal layout, got:\n${lines.join("\n")}`);
   assert.ok(lines[0].startsWith("~/w/h/pi-cost-transparency-statusline  ⎇ main  ⌂ no worktree"));
   assert.ok(lines[0].endsWith("◈ google-vertex/gemini-4-neon · medium"));
-  assert.ok(lines[1].startsWith("In $0.02  Out $0.05  R $0.01  W n/a  ┊  Total $0.07  ┊  $/1M Out $21.21"));
-  assert.ok(lines[1].endsWith("6.2%/1M"));
-  assert.equal(visibleWidth(lines[1]), 120);
+  assert.equal(lines[1], "In $0.02  Out $0.05  R $0.01  W n/a  ┊  Total $0.07  ┊  $/1M Out $21.21  ┊  62k/1M (6.2%)");
 
   const combined = lines.join("\n");
   assert.ok(!combined.includes("12k") && !combined.includes("50k") && !combined.includes("62,000"));
@@ -326,9 +324,9 @@ test("pi-default theme uses Pi's neutral grey and highlights context thresholds 
 
   const normalRows = normal.render(80);
   assert.ok(normalRows[0].includes("\x1b[38;2;126;136;142m"), "cwd uses Pi dim grey #7e888e");
-  assert.ok(normalRows[1].includes("\x1b[38;2;126;136;142m50.0%/200k"));
-  assert.ok(warn.render(80)[0].includes("\x1b[38;2;205;154;34m75.0%/200k"), "warning uses Pi #cd9a22");
-  assert.ok(critical.render(80)[0].includes("\x1b[38;2;234;127;129m95.0%/200k"), "error uses Pi #ea7f81");
+  assert.ok(normalRows[1].includes("\x1b[38;2;126;136;142m100k/200k (50.0%)"));
+  assert.ok(warn.render(80)[0].includes("\x1b[38;2;205;154;34m150k/200k (75.0%)"), "warning uses Pi #cd9a22");
+  assert.ok(critical.render(80)[0].includes("\x1b[38;2;234;127;129m190k/200k (95.0%)"), "error uses Pi #ea7f81");
 });
 
 test("extension statuses such as sandbox status are preserved cleanly in minimal layout", async () => {

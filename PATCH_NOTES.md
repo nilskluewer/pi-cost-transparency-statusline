@@ -1,5 +1,11 @@
 # Patch notes
 
+## 0.7.1
+
+### Changed
+
+- Placed context usage inline next to the cost items in the `minimal` layout instead of right-aligning it, and included the absolute used context token count (`62k/1M (6.2%)`).
+
 ## 0.7.0
 
 ### Added

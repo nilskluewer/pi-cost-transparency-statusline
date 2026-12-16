@@ -386,7 +386,7 @@ function shortenCwd(rawCwd: string, home: string): string {
 	return `${prefix}${[...parts.slice(0, -1).map(abbreviateSegment), last].join("/")}`;
 }
 
-function formatWindow(tokens: number): string {
+function formatCompactTokens(tokens: number): string {
 	if (tokens < 1_000) return `${tokens}`;
 	if (tokens < 10_000) return `${(tokens / 1_000).toFixed(1).replace(/\.0$/, "")}k`;
 	if (tokens < 1_000_000) return `${Math.round(tokens / 1_000)}k`;
@@ -412,12 +412,13 @@ function formatContext(
 	const window = ctxUsage?.contextWindow ?? fallbackWindow;
 	if (!window || window <= 0) return c.label("n/a");
 
+	const tokens = ctxUsage?.tokens;
 	const percent = ctxUsage?.percent;
-	if (percent === null || percent === undefined) {
-		return c.label(`?/${formatWindow(window)}`);
+	if (tokens === null || tokens === undefined || percent === null || percent === undefined) {
+		return c.label(`?/${formatCompactTokens(window)}`);
 	}
 
-	const text = `${percent.toFixed(1)}%/${formatWindow(window)}`;
+	const text = `${formatCompactTokens(tokens)}/${formatCompactTokens(window)} (${percent.toFixed(1)}%)`;
 	if (percent > 90) return c.error(text);
 	if (percent > 70) return c.warning(text);
 	return c.contextText(text);
@@ -881,42 +882,23 @@ export default function (pi: ExtensionAPI) {
 							const rate = totals.tokOut > 0 ? formatUsd(totals.costTotal * 1_000_000 / totals.tokOut, 2) : "—";
 							summaryItems.push(c.label("$/1M Out ") + c.costTotal(rate));
 						}
+						if (enabled("context")) {
+							summaryItems.push(formatContext(ctx.getContextUsage(), ctx.model?.contextWindow, c));
+						}
 
 						const breakdownLine = breakdownItems.join("  ");
-						const leftMetrics = [breakdownLine, ...summaryItems].filter(Boolean).join(SEP);
-						const rightMetrics = enabled("context") ? formatContext(ctx.getContextUsage(), ctx.model?.contextWindow, c) : "";
+						const fullLine = [breakdownLine, ...summaryItems].filter(Boolean).join(SEP);
 
-						if (leftMetrics && rightMetrics) {
-							const gap = width - visibleWidth(leftMetrics) - visibleWidth(rightMetrics);
-							if (gap >= 2) {
-								metricsLines.push(leftMetrics + " ".repeat(gap) + rightMetrics);
-							} else if (breakdownLine && summaryItems.length > 0) {
-								metricsLines.push(breakdownLine);
-								const summaryLine = summaryItems.join(SEP);
-								const summaryGap = width - visibleWidth(summaryLine) - visibleWidth(rightMetrics);
-								if (summaryGap >= 2) {
-									metricsLines.push(summaryLine + " ".repeat(summaryGap) + rightMetrics);
-								} else {
-									metricsLines.push(...(visibleWidth(summaryLine) <= width ? [summaryLine] : summaryItems), rightMetrics);
-								}
+						if (fullLine) {
+							if (visibleWidth(fullLine) <= width) {
+								metricsLines.push(fullLine);
 							} else {
-								const fallback = visibleWidth(leftMetrics) <= width
-									? [leftMetrics]
-									: [breakdownLine, ...summaryItems].filter(Boolean);
-								metricsLines.push(...fallback, rightMetrics);
-							}
-						} else if (leftMetrics) {
-							if (visibleWidth(leftMetrics) <= width) {
-								metricsLines.push(leftMetrics);
-							} else {
-								const summaryLine = summaryItems.join(SEP);
 								if (breakdownLine) metricsLines.push(breakdownLine);
+								const summaryLine = summaryItems.join(SEP);
 								if (summaryLine) {
 									metricsLines.push(...(visibleWidth(summaryLine) <= width ? [summaryLine] : summaryItems));
 								}
 							}
-						} else if (rightMetrics) {
-							metricsLines.push(rightMetrics);
 						}
 					} else {
 						const totalInTokens = totals.tokIn + totals.tokCacheRead + totals.tokCacheWrite;

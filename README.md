@@ -17,7 +17,7 @@ It replaces Pi's footer with a configurable telemetry status line available in t
 - current working directory (shortened in `minimal` layout), Git branch, and Git worktree name or no-worktree status
 - active provider, model, and thinking level
 - `detailed` layout: accumulated input/output/cache-read/cache-write tokens, cache hit rate with progress rail, context progress rail, and 4-decimal cost breakdown
-- `minimal` layout: compact two-line view with 2-decimal costs (`In`, `Out`, `R`, `W`, `Total`, `$/1M Out`) and Pi-style context percentage (`6.2%/1M`)
+- `minimal` layout: compact two-line view with 2-decimal costs (`In`, `Out`, `R`, `W`, `Total`, `$/1M Out`) and inline context usage (`62k/1M (6.2%)`)
 - configurable extension statuses (such as sandbox status or task progress)
 - Codex or Anthropic subscription quota when provider data is available
 
