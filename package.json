@@ -1,7 +1,7 @@
 {
   "name": "@nilskluewer/pi-cost-transparency-statusline",
-  "version": "0.7.2",
-  "description": "Cost transparency status line for Pi: full-detail token and cost breakdown (input/output/cache), cache hit rate, context usage, model, and thinking level.",
+  "version": "0.7.3",
+  "description": "Configurable status line for the Pi coding agent with token usage, session cost, prompt cache hit rate, context window usage, and Git worktree.",
   "type": "module",
   "keywords": [
     "pi-package",
@@ -16,7 +16,11 @@
     "tui",
     "terminal",
     "tokens",
-    "cost"
+    "cost",
+    "token-usage",
+    "session-cost",
+    "context-window",
+    "cache-hit-rate"
   ],
   "author": {
     "name": "Nils Klüwer",

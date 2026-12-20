@@ -1,5 +1,9 @@
 # Patch notes
 
+## 0.7.3
+
+- Clarified how to find the status line by token usage, session cost, and context window usage. No runtime changes.
+
 ## 0.7.1
 
 ### Changed

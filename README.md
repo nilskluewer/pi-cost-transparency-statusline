@@ -1,6 +1,6 @@
 # @nilskluewer/pi-cost-transparency-statusline
 
-A cost transparency status line for the [Pi coding agent](https://pi.dev/).
+See token usage, session cost, prompt cache hit rate, and context window usage in a configurable status line for the [Pi coding agent](https://pi.dev/).
 
 ## Setup
 
