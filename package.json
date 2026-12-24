@@ -1,6 +1,6 @@
 {
   "name": "@nilskluewer/pi-cost-transparency-statusline",
-  "version": "0.7.3",
+  "version": "0.7.4",
   "description": "Configurable status line for the Pi coding agent with token usage, session cost, prompt cache hit rate, context window usage, and Git worktree.",
   "type": "module",
   "keywords": [

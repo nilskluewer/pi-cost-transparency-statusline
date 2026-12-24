@@ -1,5 +1,8 @@
 # @nilskluewer/pi-cost-transparency-statusline
 
+[![npm version](https://img.shields.io/npm/v/@nilskluewer/pi-cost-transparency-statusline?style=for-the-badge)](https://www.npmjs.com/package/@nilskluewer/pi-cost-transparency-statusline)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=for-the-badge)](https://opensource.org/licenses/MIT)
+
 See token usage, session cost, prompt cache hit rate, and context window usage in a configurable status line for the [Pi coding agent](https://pi.dev/).
 
 ## Setup
