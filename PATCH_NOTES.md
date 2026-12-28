@@ -1,5 +1,11 @@
 # Patch notes
 
+## 0.8.0
+
+### Added
+
+- Display Pi's `(auto)` auto-compaction indicator next to context usage in both `minimal` and `detailed` layouts when `compaction.enabled` is active (resolving project `.pi/settings.json` over global `settings.json`, updating live on `/settings` toggles).
+
 ## 0.7.3
 
 - Clarified how to find the status line by token usage, session cost, and context window usage. No runtime changes.

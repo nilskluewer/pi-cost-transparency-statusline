@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -23,7 +23,18 @@ function resolveHostPiEntry() {
   try {
     const piBin = execFileSync("which", ["pi"], { encoding: "utf8" }).trim();
     if (piBin && existsSync(piBin)) {
-      const content = readFileSync(piBin, "utf8");
+      const resolvedBin = realpathSync(piBin);
+      const managedAgentDir = dirname(dirname(resolvedBin));
+      const versionFile = join(managedAgentDir, "install/current-version");
+      if (existsSync(versionFile)) {
+        const version = readFileSync(versionFile, "utf8").trim();
+        if (version) {
+          candidates.push(
+            join(managedAgentDir, "install/releases", version, "node_modules/@earendil-works/pi-coding-agent/dist/index.js"),
+          );
+        }
+      }
+      const content = readFileSync(resolvedBin, "utf8");
       const match = content.match(/['"]([^'"]+@earendil-works\/pi-coding-agent\/dist\/cli\.js)['"]/);
       if (match) candidates.push(join(dirname(match[1]), "index.js"));
     }
@@ -254,7 +265,7 @@ test("minimal layout renders two lines with 2-decimal costs, no symbols or token
   assert.equal(lines.length, 2, `expected 2-line minimal layout, got:\n${lines.join("\n")}`);
   assert.ok(lines[0].startsWith("~/w/h/pi-cost-transparency-statusline  ⎇ main  ⌂ no worktree"));
   assert.ok(lines[0].endsWith("◈ google-vertex/gemini-4-neon · medium"));
-  assert.equal(lines[1], "In $0.02  Out $0.05  R $0.01  W n/a  ┊  Total $0.07  ┊  $/1M Out $21.21  ┊  62k/1M (6.2%)");
+  assert.equal(lines[1], "In $0.02  Out $0.05  R $0.01  W n/a  ┊  Total $0.07  ┊  $/1M Out $21.21  ┊  62k/1M (6.2%) (auto)");
 
   const combined = lines.join("\n");
   assert.ok(!combined.includes("12k") && !combined.includes("50k") && !combined.includes("62,000"));
@@ -300,7 +311,7 @@ test("pi-default theme uses Pi's neutral grey and highlights context thresholds 
     segments: ["context"],
     contextUsage: { tokens: null, contextWindow: 1_000_000, percent: null },
   });
-  assert.equal(stripVTControlCharacters(unknown.render(80)[0]), "?/1M");
+  assert.equal(stripVTControlCharacters(unknown.render(80)[0]), "?/1M (auto)");
 
   const { footer: normal } = await createFooter({
     layout: "minimal",
@@ -324,9 +335,9 @@ test("pi-default theme uses Pi's neutral grey and highlights context thresholds 
 
   const normalRows = normal.render(80);
   assert.ok(normalRows[0].includes("\x1b[38;2;126;136;142m"), "cwd uses Pi dim grey #7e888e");
-  assert.ok(normalRows[1].includes("\x1b[38;2;126;136;142m100k/200k (50.0%)"));
-  assert.ok(warn.render(80)[0].includes("\x1b[38;2;205;154;34m150k/200k (75.0%)"), "warning uses Pi #cd9a22");
-  assert.ok(critical.render(80)[0].includes("\x1b[38;2;234;127;129m190k/200k (95.0%)"), "error uses Pi #ea7f81");
+  assert.ok(normalRows[1].includes("\x1b[38;2;126;136;142m100k/200k (50.0%) (auto)"));
+  assert.ok(warn.render(80)[0].includes("\x1b[38;2;205;154;34m150k/200k (75.0%) (auto)"), "warning uses Pi #cd9a22");
+  assert.ok(critical.render(80)[0].includes("\x1b[38;2;234;127;129m190k/200k (95.0%) (auto)"), "error uses Pi #ea7f81");
 });
 
 test("extension statuses such as sandbox status are preserved cleanly in minimal layout", async () => {
@@ -342,4 +353,53 @@ test("extension statuses such as sandbox status are preserved cleanly in minimal
   });
   const lines = footer.render(120).map(stripVTControlCharacters);
   assert.deepEqual(lines, ["/project", "build: running checks  ┊  sandbox: gondolin"]);
+});
+
+test("auto-compaction indicator (auto) follows Pi global and project settings in both layouts", async () => {
+  const globalSettingsPath = join(agentDir, "settings.json");
+  const projectDir = mkdtempSync(join(tmpdir(), "pi-statusline-proj-"));
+  const projectSettingsDir = join(projectDir, ".pi");
+  const projectSettingsPath = join(projectSettingsDir, "settings.json");
+  const contextUsage = { tokens: 68_000, contextWindow: 272_000, percent: 25 };
+
+  try {
+    rmSync(globalSettingsPath, { force: true });
+
+    const { footer: minimal } = await createFooter({
+      layout: "minimal",
+      cwd: projectDir,
+      segments: ["context"],
+      contextUsage,
+    });
+    const { footer: detailed } = await createFooter({
+      layout: "detailed",
+      cwd: projectDir,
+      segments: ["context"],
+      contextUsage,
+    });
+
+    // Default (no settings.json): auto-compaction enabled -> (auto) shown
+    assert.equal(stripVTControlCharacters(minimal.render(120)[0]), "68k/272k (25.0%) (auto)");
+    assert.match(stripVTControlCharacters(detailed.render(120)[0]), /^Context 68,000\/272,000 tok .* 25\.0% \(auto\)$/);
+
+    // Global compaction.enabled: false -> hides (auto) on next render without restart
+    writeFileSync(globalSettingsPath, JSON.stringify({ compaction: { enabled: false } }));
+    assert.equal(stripVTControlCharacters(minimal.render(120)[0]), "68k/272k (25.0%)");
+    assert.match(stripVTControlCharacters(detailed.render(120)[0]), /^Context 68,000\/272,000 tok .* 25\.0%$/);
+
+    // Project compaction.enabled: true overrides global false
+    mkdirSync(projectSettingsDir, { recursive: true });
+    writeFileSync(projectSettingsPath, JSON.stringify({ compaction: { enabled: true } }));
+    assert.equal(stripVTControlCharacters(minimal.render(120)[0]), "68k/272k (25.0%) (auto)");
+    assert.match(stripVTControlCharacters(detailed.render(120)[0]), /^Context 68,000\/272,000 tok .* 25\.0% \(auto\)$/);
+
+    // Project compaction.enabled: false overrides global true
+    writeFileSync(globalSettingsPath, JSON.stringify({ compaction: { enabled: true } }));
+    writeFileSync(projectSettingsPath, JSON.stringify({ compaction: { enabled: false } }));
+    assert.equal(stripVTControlCharacters(minimal.render(120)[0]), "68k/272k (25.0%)");
+    assert.match(stripVTControlCharacters(detailed.render(120)[0]), /^Context 68,000\/272,000 tok .* 25\.0%$/);
+  } finally {
+    rmSync(globalSettingsPath, { force: true });
+    rmSync(projectDir, { recursive: true, force: true });
+  }
 });

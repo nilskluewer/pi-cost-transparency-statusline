@@ -6,6 +6,8 @@
  */
 
 import {
+	CONFIG_DIR_NAME,
+	getAgentDir,
 	getSettingsListTheme,
 	type ExtensionAPI,
 	type ExtensionContext,
@@ -13,8 +15,9 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Container, type SettingItem, SettingsList, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { execFileSync } from "node:child_process";
+import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename } from "node:path";
+import { basename, join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import {
 	createDefaultConfig,
@@ -404,21 +407,79 @@ function formatExactTokenCount(n: number): string {
 	return n.toLocaleString("en-US");
 }
 
+function readCompactionEnabledFromFile(filePath: string): boolean | undefined {
+	try {
+		const raw = readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
+		const parsed = JSON.parse(raw) as { compaction?: { enabled?: unknown } };
+		return typeof parsed?.compaction?.enabled === "boolean" ? parsed.compaction.enabled : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function fileStamp(filePath: string): string {
+	try {
+		const stat = statSync(filePath);
+		return `${stat.ino}:${stat.mtimeMs}:${stat.size}`;
+	} catch {
+		return "missing";
+	}
+}
+
+/** Resolve Pi's effective `compaction.enabled` setting (project overrides global, defaults to true). */
+function createAutoCompactReader(): (cwd: string) => boolean {
+	let cache:
+		| {
+				globalPath: string;
+				projectPath: string;
+				globalStamp: string;
+				projectStamp: string;
+				enabled: boolean;
+		  }
+		| undefined;
+
+	return (cwd: string): boolean => {
+		const globalPath = join(getAgentDir(), "settings.json");
+		const projectPath = join(cwd, CONFIG_DIR_NAME, "settings.json");
+		const globalStamp = fileStamp(globalPath);
+		const projectStamp = fileStamp(projectPath);
+
+		if (
+			cache &&
+			cache.globalPath === globalPath &&
+			cache.projectPath === projectPath &&
+			cache.globalStamp === globalStamp &&
+			cache.projectStamp === projectStamp
+		) {
+			return cache.enabled;
+		}
+
+		const globalEnabled = globalStamp !== "missing" ? readCompactionEnabledFromFile(globalPath) : undefined;
+		const projectEnabled = projectStamp !== "missing" ? readCompactionEnabledFromFile(projectPath) : undefined;
+		const enabled = projectEnabled ?? globalEnabled ?? true;
+
+		cache = { globalPath, projectPath, globalStamp, projectStamp, enabled };
+		return enabled;
+	};
+}
+
 function formatContext(
 	ctxUsage: ReturnType<ExtensionContext["getContextUsage"]>,
 	fallbackWindow: number | undefined,
 	c: Palette,
+	autoCompactEnabled = true,
 ): string {
 	const window = ctxUsage?.contextWindow ?? fallbackWindow;
 	if (!window || window <= 0) return c.label("n/a");
 
+	const autoSuffix = autoCompactEnabled ? " (auto)" : "";
 	const tokens = ctxUsage?.tokens;
 	const percent = ctxUsage?.percent;
 	if (tokens === null || tokens === undefined || percent === null || percent === undefined) {
-		return c.label(`?/${formatCompactTokens(window)}`);
+		return c.label(`?/${formatCompactTokens(window)}${autoSuffix}`);
 	}
 
-	const text = `${formatCompactTokens(tokens)}/${formatCompactTokens(window)} (${percent.toFixed(1)}%)`;
+	const text = `${formatCompactTokens(tokens)}/${formatCompactTokens(window)} (${percent.toFixed(1)}%)${autoSuffix}`;
 	if (percent > 90) return c.error(text);
 	if (percent > 70) return c.warning(text);
 	return c.contextText(text);
@@ -616,6 +677,7 @@ export default function (pi: ExtensionAPI) {
 	let sessionGeneration = 0;
 	let runState: RunState = "Ready";
 	let worktreeName: string | undefined;
+	const isAutoCompactEnabled = createAutoCompactReader();
 
 	const refresh = () => requestRender?.();
 
@@ -864,6 +926,7 @@ export default function (pi: ExtensionAPI) {
 
 					const SEP = c.sep("  ┊  ");
 					const metricsLines: string[] = [];
+					const autoCompactEnabled = isAutoCompactEnabled(ctx.cwd);
 
 					if (isMinimal) {
 						const breakdownItems: string[] = [];
@@ -883,7 +946,7 @@ export default function (pi: ExtensionAPI) {
 							summaryItems.push(c.label("$/1M Out ") + c.costTotal(rate));
 						}
 						if (enabled("context")) {
-							summaryItems.push(formatContext(ctx.getContextUsage(), ctx.model?.contextWindow, c));
+							summaryItems.push(formatContext(ctx.getContextUsage(), ctx.model?.contextWindow, c, autoCompactEnabled));
 						}
 
 						const breakdownLine = breakdownItems.join("  ");
@@ -920,8 +983,9 @@ export default function (pi: ExtensionAPI) {
 						};
 
 						const ctxUsage = ctx.getContextUsage();
+						const autoSuffix = autoCompactEnabled ? c.label(" (auto)") : "";
 						const contextText = ctxUsage
-							? `${c.context(formatExactTokenCount(ctxUsage.tokens ?? 0))}${c.label("/")}${c.context(formatExactTokenCount(ctxUsage.contextWindow))} tok ${progressRail(ctxUsage.percent ?? 0, c.cwd)} ${c.contextText(`${(ctxUsage.percent ?? 0).toFixed(1)}%`)}`
+							? `${c.context(formatExactTokenCount(ctxUsage.tokens ?? 0))}${c.label("/")}${c.context(formatExactTokenCount(ctxUsage.contextWindow))} tok ${progressRail(ctxUsage.percent ?? 0, c.cwd)} ${c.contextText(`${(ctxUsage.percent ?? 0).toFixed(1)}%`)}${autoSuffix}`
 							: c.context("n/a");
 
 						const columns: Array<{
