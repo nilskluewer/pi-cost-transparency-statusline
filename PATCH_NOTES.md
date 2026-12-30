@@ -1,5 +1,11 @@
 # Patch notes
 
+## 0.9.0
+
+### Added
+
+- Added inline per-extension status toggles under `extension-status` in the `/statusline` selector, persisted via `hiddenExtensionStatuses` and applied across both `minimal` and `detailed` layouts.
+
 ## 0.8.0
 
 ### Added

@@ -101,6 +101,7 @@ export interface StatuslineConfig {
 	layout: LayoutId;
 	theme: ThemeId;
 	segments: SegmentId[];
+	hiddenExtensionStatuses: string[];
 	quotaRefreshIntervalMs: number;
 }
 
@@ -135,6 +136,7 @@ export function createDefaultConfig(): StatuslineConfig {
 		layout: "detailed",
 		theme: "pastel-sci-fi",
 		segments: [...DEFAULT_SEGMENTS],
+		hiddenExtensionStatuses: [],
 		quotaRefreshIntervalMs: DEFAULT_REFRESH_INTERVAL_MS,
 	};
 }
@@ -173,6 +175,10 @@ export function normalizeConfig(value: unknown): StatuslineConfig {
 	const rawSegments = Array.isArray(input.segments) ? input.segments : fallback.segments;
 	const selected = new Set(rawSegments.filter((segment): segment is SegmentId => typeof segment === "string" && isSegmentId(segment)));
 	const segments = SEGMENTS.map((segment) => segment.id).filter((segment) => selected.has(segment));
+	const rawHidden = Array.isArray(input.hiddenExtensionStatuses) ? input.hiddenExtensionStatuses : fallback.hiddenExtensionStatuses;
+	const hiddenExtensionStatuses = [
+		...new Set(rawHidden.filter((key): key is string => typeof key === "string" && key.trim().length > 0)),
+	].sort((a, b) => a.localeCompare(b));
 	const refresh = typeof input.quotaRefreshIntervalMs === "number" ? input.quotaRefreshIntervalMs : fallback.quotaRefreshIntervalMs;
 
 	return {
@@ -180,6 +186,7 @@ export function normalizeConfig(value: unknown): StatuslineConfig {
 		layout,
 		theme,
 		segments,
+		hiddenExtensionStatuses,
 		quotaRefreshIntervalMs: Number.isFinite(refresh)
 			? Math.max(10_000, Math.min(10 * 60_000, Math.round(refresh)))
 			: fallback.quotaRefreshIntervalMs,
@@ -227,10 +234,26 @@ export function isSegmentEnabled(config: StatuslineConfig, id: SegmentId): boole
 	return config.segments.includes(id);
 }
 
+export function isExtensionStatusEnabled(config: StatuslineConfig, key: string): boolean {
+	return !config.hiddenExtensionStatuses.includes(key);
+}
+
+export function setExtensionStatus(config: StatuslineConfig, key: string, enabled: boolean): StatuslineConfig {
+	const hidden = new Set(config.hiddenExtensionStatuses);
+	if (enabled) hidden.delete(key);
+	else if (key.trim().length > 0) hidden.add(key);
+	return normalizeConfig({ ...config, hiddenExtensionStatuses: [...hidden] });
+}
+
 export function describeConfig(config: StatuslineConfig): string {
 	const layout = LAYOUTS.find((item) => item.id === config.layout);
 	const theme = THEMES.find((item) => item.id === config.theme);
 	const layoutLine = `layout: ${layout?.label ?? config.layout}`;
 	const themeLine = `theme: ${theme?.label ?? config.theme}`;
-	return [layoutLine, themeLine, ...SEGMENTS.map((segment) => `${config.segments.includes(segment.id) ? "✓" : " "} ${segment.label} — ${segment.description}`)].join("\n");
+	const segmentLines = SEGMENTS.flatMap((segment) => {
+		const line = `${config.segments.includes(segment.id) ? "✓" : " "} ${segment.label} — ${segment.description}`;
+		if (segment.id !== "task-progress" || config.hiddenExtensionStatuses.length === 0) return [line];
+		return [line, ...config.hiddenExtensionStatuses.map((key) => `    └ ${key} — hidden`)];
+	});
+	return [layoutLine, themeLine, ...segmentLines].join("\n");
 }

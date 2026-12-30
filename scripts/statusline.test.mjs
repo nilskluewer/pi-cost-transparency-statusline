@@ -68,8 +68,18 @@ after(() => {
 });
 
 const { default: statusline } = await import("../extensions/statusline.ts");
+const { initTheme } = await import("@earendil-works/pi-coding-agent");
 const { visibleWidth } = await import("@earendil-works/pi-tui");
-const { createDefaultConfig, normalizeConfig } = await import("../extensions/config.ts");
+const {
+  createDefaultConfig,
+  describeConfig,
+  isExtensionStatusEnabled,
+  loadConfig,
+  normalizeConfig,
+  setExtensionStatus,
+} = await import("../extensions/config.ts");
+
+initTheme();
 
 async function createFooter({
   provider = "github-copilot",
@@ -79,6 +89,7 @@ async function createFooter({
   layout = "detailed",
   theme = "pastel-sci-fi",
   segments,
+  hiddenExtensionStatuses,
   noModel = false,
   entries = [],
   contextUsage,
@@ -89,10 +100,17 @@ async function createFooter({
   config.layout = layout;
   config.theme = theme;
   if (segments) config.segments = segments;
+  if (hiddenExtensionStatuses) config.hiddenExtensionStatuses = hiddenExtensionStatuses;
   writeFileSync(join(agentDir, "pi-cost-transparency-statusline.json"), JSON.stringify(config));
   const handlers = new Map();
   const commands = new Map();
+  const notifications = [];
   let footer;
+  let customHandler;
+  const stubTheme = {
+    fg: (_color, text) => text,
+    bold: (text) => text,
+  };
   const ctx = {
     cwd,
     mode: "tui",
@@ -101,7 +119,25 @@ async function createFooter({
     sessionManager: { getEntries: () => entries },
     getContextUsage: () => contextUsage,
     ui: {
-      notify() {},
+      notify(message, level) {
+        notifications.push({ message, level });
+      },
+      async custom(factory) {
+        if (!customHandler) return undefined;
+        let finished = false;
+        let result;
+        const component = factory(
+          { requestRender() {} },
+          stubTheme,
+          {},
+          (value) => {
+            finished = true;
+            result = value;
+          },
+        );
+        await customHandler(component, () => finished);
+        return result;
+      },
       setFooter(factory) {
         if (!factory) return;
         footer = factory({ requestRender() {} }, {}, {
@@ -118,7 +154,22 @@ async function createFooter({
     getThinkingLevel: () => "medium",
   });
   await handlers.get("session_start")({}, ctx);
-  return { footer, ctx, handlers, commands, header: (width) => stripVTControlCharacters(footer.render(width)[0] ?? "") };
+  return {
+    footer,
+    ctx,
+    handlers,
+    commands,
+    notifications,
+    openSelector: async (interact) => {
+      customHandler = interact;
+      try {
+        await commands.get("statusline").handler("", ctx);
+      } finally {
+        customHandler = undefined;
+      }
+    },
+    header: (width) => stripVTControlCharacters(footer.render(width)[0] ?? ""),
+  };
 }
 
 // Oracles: the requested provider identity comes from ctx.model.provider, not
@@ -402,4 +453,138 @@ test("auto-compaction indicator (auto) follows Pi global and project settings in
     rmSync(globalSettingsPath, { force: true });
     rmSync(projectDir, { recursive: true, force: true });
   }
+});
+
+test("hiddenExtensionStatuses normalizes cleanly and filters individual extension statuses in both layouts", async () => {
+  assert.deepEqual(normalizeConfig({ version: 2, segments: ["cwd"] }).hiddenExtensionStatuses, []);
+  assert.deepEqual(
+    normalizeConfig({
+      hiddenExtensionStatuses: ["sandbox", " ", 42, "dreaming", "sandbox", ""],
+    }).hiddenExtensionStatuses,
+    ["dreaming", "sandbox"],
+  );
+
+  const muted = setExtensionStatus(createDefaultConfig(), "dreaming", false);
+  assert.equal(isExtensionStatusEnabled(muted, "dreaming"), false);
+  assert.equal(isExtensionStatusEnabled(muted, "sandbox"), true);
+  assert.match(describeConfig(muted), /✓ extension-status[^\n]*\n    └ dreaming — hidden/);
+  assert.equal(isExtensionStatusEnabled(setExtensionStatus(muted, "dreaming", true), "dreaming"), true);
+
+  const statuses = new Map([
+    ["sandbox", "sandbox: gondolin"],
+    ["dreaming", "idle"],
+    ["plan-mode", "step 2/4"],
+  ]);
+  const { footer: minimal } = await createFooter({
+    layout: "minimal",
+    segments: ["cwd", "task-progress"],
+    hiddenExtensionStatuses: ["dreaming"],
+    cwd: "/project",
+    extensionStatuses: statuses,
+  });
+  assert.deepEqual(
+    minimal.render(120).map(stripVTControlCharacters),
+    ["/project", "plan-mode: step 2/4  ┊  sandbox: gondolin"],
+  );
+
+  const { footer: detailed } = await createFooter({
+    layout: "detailed",
+    segments: ["cwd", "task-progress"],
+    hiddenExtensionStatuses: ["dreaming", "plan-mode"],
+    cwd: "/project",
+    extensionStatuses: statuses,
+  });
+  assert.deepEqual(
+    detailed.render(120).map(stripVTControlCharacters),
+    ["/project", "Task sandbox: gondolin"],
+  );
+
+  // Hiding every active extension status omits the extension status line completely.
+  const { footer: allHidden } = await createFooter({
+    layout: "detailed",
+    segments: ["cwd", "task-progress"],
+    hiddenExtensionStatuses: ["dreaming", "plan-mode", "sandbox"],
+    cwd: "/project",
+    extensionStatuses: statuses,
+  });
+  assert.deepEqual(allHidden.render(120).map(stripVTControlCharacters), ["/project"]);
+});
+
+test("/statusline selector shows inline per-extension toggles under extension-status and persists changes", async () => {
+  const statuses = new Map([
+    ["sandbox", "sandbox: gondolin"],
+    ["dreaming", "idle"],
+    ["layout", "custom ext using a built-in id"],
+    ["pi-cost-transparency-statusline", "internal"],
+  ]);
+  const { footer, openSelector, commands, ctx, notifications } = await createFooter({
+    layout: "minimal",
+    segments: ["cwd", "task-progress"],
+    hiddenExtensionStatuses: ["saved-only"],
+    cwd: "/project",
+    extensionStatuses: statuses,
+  });
+
+  // Render once so transient keys seen during the session are also tracked after being cleared.
+  footer.render(120);
+  statuses.delete("dreaming");
+
+  await openSelector((component) => {
+    const view = (query = "") => {
+      for (const ch of query) component.handleInput(ch);
+      return component.render(100).map(stripVTControlCharacters).join("\n");
+    };
+
+    // Unfiltered list places indented extension rows right under extension-status and excludes self key.
+    const initial = view();
+    assert.ok(!initial.includes("pi-cost-transparency-statusline"), initial);
+
+    // Search for "dreaming" (previously seen in session) and toggle it off.
+    const dreamingView = view("dreaming");
+    assert.match(dreamingView, /└ dreaming\s+\[x\]/);
+    assert.match(dreamingView, /No active status right now \(status key: dreaming\)/);
+    component.handleInput("\r");
+    assert.match(component.render(100).map(stripVTControlCharacters).join("\n"), /└ dreaming\s+\[\]/);
+
+    // Clear search, search for "layout" (colliding with built-in setting ID), verify live preview, and toggle off.
+    for (let i = 0; i < "dreaming".length; i++) component.handleInput("\x7f");
+    const layoutView = view("└ layout");
+    assert.match(layoutView, /└ layout\s+\[x\]/);
+    assert.match(layoutView, /Current: "custom ext using a built-in id" \(status key: layout\)/);
+    component.handleInput("\r");
+
+    // Verify saved-only hidden key is also listed and starts unchecked.
+    for (let i = 0; i < "└ layout".length; i++) component.handleInput("\x7f");
+    const savedView = view("saved-only");
+    assert.match(savedView, /└ saved-only\s+\[\]/);
+    assert.match(savedView, /Hidden in config; no active status right now \(status key: saved-only\)/);
+
+    // Close selector with Escape.
+    component.handleInput("\x1b");
+  });
+
+  // Built-in layout setting must be untouched while extension key "layout" is hidden.
+  const persisted = loadConfig();
+  assert.equal(persisted.layout, "minimal");
+  assert.deepEqual(persisted.hiddenExtensionStatuses, ["dreaming", "layout", "saved-only"]);
+  assert.deepEqual(
+    footer.render(120).map(stripVTControlCharacters),
+    ["/project", "sandbox: gondolin"],
+  );
+
+  // Reset defaults inside the selector restores all extension toggles to enabled.
+  await openSelector((component) => {
+    for (const ch of "Reset defaults") component.handleInput(ch);
+    component.handleInput("\r");
+    for (let i = 0; i < "Reset defaults".length; i++) component.handleInput("\x7f");
+    for (const ch of "saved-only") component.handleInput(ch);
+    const resetView = component.render(100).map(stripVTControlCharacters).join("\n");
+    assert.match(resetView, /└ saved-only\s+\[x\]/);
+    component.handleInput("\x1b");
+  });
+  assert.deepEqual(loadConfig().hiddenExtensionStatuses, []);
+
+  // No extra CLI subcommands were added for extension toggles.
+  await commands.get("statusline").handler("ext off sandbox", ctx);
+  assert.equal(notifications.at(-1)?.level, "warning");
 });

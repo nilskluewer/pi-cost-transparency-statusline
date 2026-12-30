@@ -22,6 +22,7 @@ import { stripVTControlCharacters } from "node:util";
 import {
 	createDefaultConfig,
 	describeConfig,
+	isExtensionStatusEnabled,
 	isLayoutId,
 	isSegmentEnabled,
 	isThemeId,
@@ -31,6 +32,7 @@ import {
 	loadConfig,
 	normalizeConfig,
 	saveConfig,
+	setExtensionStatus,
 	setLayout,
 	setSegment,
 	setTheme,
@@ -523,16 +525,66 @@ function collectTotals(ctx: ExtensionContext): Totals {
 	return totals;
 }
 
-function statusText(footerData: ReadonlyFooterDataProvider, c: Palette): string | undefined {
+const EXTENSION_STATUS_ITEM_PREFIX = "ext:";
+
+interface ExtensionStatusOption {
+	key: string;
+	activeText?: string;
+}
+
+function cleanStatusValue(value: string): string {
+	return value.replace(/[\r\n\t]/g, " ").replace(/ +/g, " ").trim();
+}
+
+function statusText(footerData: ReadonlyFooterDataProvider, config: StatuslineConfig, c: Palette): string | undefined {
 	const statuses = [...footerData.getExtensionStatuses()]
-		.filter(([key, value]) => key !== STATUSLINE_STATUS_KEY && value.trim().length > 0)
+		.filter(([key, value]) => key !== STATUSLINE_STATUS_KEY && isExtensionStatusEnabled(config, key) && value.trim().length > 0)
 		.sort(([a], [b]) => a.localeCompare(b))
 		.map(([key, value]) => {
-			const clean = value.replace(/[\r\n\t]/g, " ").replace(/ +/g, " ").trim();
+			const clean = cleanStatusValue(value);
 			const plain = stripVTControlCharacters(clean).toLowerCase();
 			return plain.startsWith(key.toLowerCase()) ? clean : `${c.label(`${key}:`)} ${clean}`;
 		});
 	return statuses.length > 0 ? statuses.join(c.sep("  ┊  ")) : undefined;
+}
+
+function collectExtensionStatusOptions(
+	config: StatuslineConfig,
+	activeStatuses: ReadonlyMap<string, string> | undefined,
+	seenKeys: ReadonlySet<string>,
+): ExtensionStatusOption[] {
+	const keys = new Set<string>();
+	const activeClean = new Map<string, string>();
+	if (activeStatuses) {
+		for (const [key, value] of activeStatuses) {
+			if (key === STATUSLINE_STATUS_KEY || key.trim().length === 0) continue;
+			const clean = cleanStatusValue(value);
+			if (clean.length > 0) {
+				keys.add(key);
+				activeClean.set(key, stripVTControlCharacters(clean));
+			}
+		}
+	}
+	for (const key of seenKeys) {
+		if (key !== STATUSLINE_STATUS_KEY && key.trim().length > 0) keys.add(key);
+	}
+	for (const key of config.hiddenExtensionStatuses) {
+		if (key !== STATUSLINE_STATUS_KEY && key.trim().length > 0) keys.add(key);
+	}
+	return [...keys]
+		.sort((a, b) => a.localeCompare(b))
+		.map((key) => ({ key, activeText: activeClean.get(key) }));
+}
+
+function formatExtensionStatusDescription(option: ExtensionStatusOption, config: StatuslineConfig): string {
+	if (option.activeText) {
+		const preview = truncateToWidth(option.activeText, 80);
+		return `Current: "${preview}" (status key: ${option.key})`;
+	}
+	if (!isExtensionStatusEnabled(config, option.key)) {
+		return `Hidden in config; no active status right now (status key: ${option.key})`;
+	}
+	return `No active status right now (status key: ${option.key})`;
 }
 
 function statuslineSegment(config: StatuslineConfig, id: SegmentId): boolean {
@@ -541,6 +593,12 @@ function statuslineSegment(config: StatuslineConfig, id: SegmentId): boolean {
 
 function saveSegmentConfig(config: StatuslineConfig, id: SegmentId, enabled: boolean): StatuslineConfig {
 	const next = setSegment(config, id, enabled);
+	saveConfig(next);
+	return next;
+}
+
+function saveExtensionStatusConfig(config: StatuslineConfig, key: string, enabled: boolean): StatuslineConfig {
+	const next = setExtensionStatus(config, key, enabled);
 	saveConfig(next);
 	return next;
 }
@@ -561,6 +619,7 @@ async function openStatuslineSelector(
 	ctx: ExtensionContext,
 	getConfig: () => StatuslineConfig,
 	setConfig: (config: StatuslineConfig) => void,
+	getExtensionStatuses: () => ExtensionStatusOption[],
 	refresh: () => void,
 ): Promise<void> {
 	if (ctx.mode !== "tui") {
@@ -579,6 +638,10 @@ async function openStatuslineSelector(
 		const segmentIds = new Set(listSegments().map((segment) => segment.id));
 		const layoutIds = new Set(listLayouts().map((item) => item.id));
 		const themeIds = new Set(listThemes().map((item) => item.id));
+		const extensionOptions = getExtensionStatuses();
+		const extensionKeyById = new Map(
+			extensionOptions.map((option) => [`${EXTENSION_STATUS_ITEM_PREFIX}${option.key}`, option.key]),
+		);
 		const settingsTheme = getSettingsListTheme();
 		const checkboxTheme = {
 			...settingsTheme,
@@ -600,13 +663,26 @@ async function openStatuslineSelector(
 				currentValue: getConfig().theme,
 				values: listThemes().map((item) => item.id),
 			},
-			...listSegments().map((segment) => ({
-				id: segment.id,
-				label: segment.label,
-				description: segment.description,
-				currentValue: statuslineSegment(getConfig(), segment.id) ? "enabled" : "disabled",
-				values: ["enabled", "disabled"],
-			})),
+			...listSegments().flatMap((segment): SettingItem[] => {
+				const segmentItem: SettingItem = {
+					id: segment.id,
+					label: segment.label,
+					description: segment.description,
+					currentValue: statuslineSegment(getConfig(), segment.id) ? "enabled" : "disabled",
+					values: ["enabled", "disabled"],
+				};
+				if (segment.id !== "task-progress") return [segmentItem];
+				return [
+					segmentItem,
+					...extensionOptions.map((option): SettingItem => ({
+						id: `${EXTENSION_STATUS_ITEM_PREFIX}${option.key}`,
+						label: `  └ ${truncateToWidth(option.key, 32)}`,
+						description: formatExtensionStatusDescription(option, getConfig()),
+						currentValue: isExtensionStatusEnabled(getConfig(), option.key) ? "enabled" : "disabled",
+						values: ["enabled", "disabled"],
+					})),
+				];
+			}),
 			{
 				id: "reset",
 				label: "Reset defaults",
@@ -637,6 +713,9 @@ async function openStatuslineSelector(
 								statuslineSegment(next, segment.id) ? "enabled" : "disabled",
 							);
 						}
+						for (const extItemId of extensionKeyById.keys()) {
+							settingsList.updateValue(extItemId, "enabled");
+						}
 					} else if (layoutIds.has(newValue as LayoutId) && id === "layout") {
 						const next = saveLayoutConfig(getConfig(), newValue as LayoutId);
 						setConfig(next);
@@ -645,6 +724,9 @@ async function openStatuslineSelector(
 						setConfig(next);
 					} else if (segmentIds.has(id as SegmentId)) {
 						const next = saveSegmentConfig(getConfig(), id as SegmentId, newValue === "enabled");
+						setConfig(next);
+					} else if (extensionKeyById.has(id)) {
+						const next = saveExtensionStatusConfig(getConfig(), extensionKeyById.get(id)!, newValue === "enabled");
 						setConfig(next);
 					}
 					refresh();
@@ -673,10 +755,12 @@ export default function (pi: ExtensionAPI) {
 	let config = loadConfig();
 	let quotaSnapshot: QuotaSnapshot | undefined;
 	let requestRender: (() => void) | undefined;
+	let activeFooterData: ReadonlyFooterDataProvider | undefined;
 	let quotaTimer: ReturnType<typeof setInterval> | undefined;
 	let sessionGeneration = 0;
 	let runState: RunState = "Ready";
 	let worktreeName: string | undefined;
+	const seenExtensionStatusKeys = new Set<string>();
 	const isAutoCompactEnabled = createAutoCompactReader();
 
 	const refresh = () => requestRender?.();
@@ -792,7 +876,13 @@ export default function (pi: ExtensionAPI) {
 			const name = tokens[1];
 
 			if (!command) {
-				await openStatuslineSelector(ctx, () => config, (next) => applyConfig(next, ctx), refresh);
+				await openStatuslineSelector(
+					ctx,
+					() => config,
+					(next) => applyConfig(next, ctx),
+					() => collectExtensionStatusOptions(config, activeFooterData?.getExtensionStatuses(), seenExtensionStatusKeys),
+					refresh,
+				);
 				return;
 			}
 			if (command === "list") {
@@ -853,14 +943,17 @@ export default function (pi: ExtensionAPI) {
 		config = loadConfig();
 		runState = "Ready";
 		worktreeName = getGitWorktreeName(ctx.cwd);
+		seenExtensionStatusKeys.clear();
 
 		ctx.ui.setFooter((tui, theme, footerData) => {
 			requestRender = () => tui.requestRender();
+			activeFooterData = footerData;
 			const unsubBranch = footerData.onBranchChange(() => tui.requestRender());
 
 			return {
 				dispose() {
 					requestRender = undefined;
+					if (activeFooterData === footerData) activeFooterData = undefined;
 					unsubBranch();
 				},
 				invalidate() {},
@@ -1029,9 +1122,15 @@ export default function (pi: ExtensionAPI) {
 						metricsLines.push(...summaryLines);
 					}
 
+					for (const [key, value] of footerData.getExtensionStatuses()) {
+						if (key !== STATUSLINE_STATUS_KEY && key.trim().length > 0 && value.trim().length > 0) {
+							seenExtensionStatusKeys.add(key);
+						}
+					}
+
 					const extraLines: string[] = [];
 					if (enabled("task-progress")) {
-						const progress = statusText(footerData, c);
+						const progress = statusText(footerData, config, c);
 						if (progress) extraLines.push(truncateToWidth(isMinimal ? progress : c.task("Task ") + progress, width));
 					}
 					if (enabled("subscription-quota") && quotaSnapshot) {
